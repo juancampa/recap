@@ -178,6 +178,19 @@ impl Store {
         &self.meta[idx].id
     }
 
+    /// The identity of the diff text of the file change at `idx`: the two
+    /// snapshots that the diff reads. The content of a snapshot file never
+    /// changes, so the key identifies the diff text. The part of a path
+    /// inside the cache root is relative (see [`entry_key`]).
+    pub fn diff_key(&self, idx: usize) -> String {
+        let old = self
+            .prev_snapshot(idx)
+            .map(|p| p.to_string_lossy())
+            .unwrap_or_default();
+        let new = self.history.entries[idx].snapshot_path.display();
+        relative_to_cache(&format!("{old}::{new}"))
+    }
+
     /// The content of the entry at `idx` before the change: the base that the
     /// source recorded, else the previous snapshot of the same file.
     pub fn prev_snapshot(&self, idx: usize) -> Option<&Path> {

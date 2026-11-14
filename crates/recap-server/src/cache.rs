@@ -25,9 +25,13 @@ const VERSION_FILE: &str = "cache-version";
 
 /// The entries of the prod cache that the test cache does not copy. The
 /// test server uses the model server and the model files of the prod cache.
-/// `recap.log` is the log file of older versions. `embeddings.db` gets a
+/// `recap.log` is the log file of older versions. A database gets a
 /// separate copy (see [`copy_cache`]).
-const NOT_COPIED: &[&str] = &["llamacpp", "models", "recap.log", "embeddings.db"];
+const NOT_COPIED: &[&str] = &["llamacpp", "models", "recap.log"];
+
+/// The SQLite databases of the cache. [`copy_cache`] copies each one with
+/// `VACUUM INTO`.
+const DATABASES: &[&str] = &["embeddings.db", crate::search::CONTENT_DB];
 
 /// Migration N changes the cache from version N to version N + 1. The
 /// argument is the cache root.
@@ -111,9 +115,9 @@ pub fn prepare_test_cache() -> anyhow::Result<()> {
 /// The snapshot directories and `sessions.json` are copied with `cp -c`,
 /// which makes an APFS clone: the copy is fast and uses no extra disk space.
 /// The loaders write each file atomically, so the copy holds no partial
-/// file. The prod server can write to `embeddings.db` during the copy, so
-/// the function copies it with `VACUUM INTO`, which reads one consistent
-/// state of the database.
+/// file. The prod server can write to a database during the copy, so the
+/// function copies each database with `VACUUM INTO`, which reads one
+/// consistent state of the database.
 pub fn copy_cache(from: &Path, to: &Path) -> anyhow::Result<()> {
     if to.exists() {
         fs::remove_dir_all(to).with_context(|| format!("cannot delete {}", to.display()))?;
@@ -125,7 +129,11 @@ pub fn copy_cache(from: &Path, to: &Path) -> anyhow::Result<()> {
     for item in fs::read_dir(from)? {
         let item = item?;
         let name = item.file_name();
-        if NOT_COPIED.iter().any(|n| name == *n) {
+        // The `-wal` and `-shm` files of a database belong to the original.
+        let is_database = DATABASES
+            .iter()
+            .any(|db| name.to_string_lossy().starts_with(db));
+        if is_database || NOT_COPIED.iter().any(|n| name == *n) {
             continue;
         }
         let status = Command::new("cp")
@@ -138,13 +146,16 @@ pub fn copy_cache(from: &Path, to: &Path) -> anyhow::Result<()> {
             bail!("cp -cR {} failed", item.path().display());
         }
     }
-    let db = from.join("embeddings.db");
-    if db.exists() {
+    for name in DATABASES {
+        let db = from.join(name);
+        if !db.exists() {
+            continue;
+        }
         let conn =
             rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let target = to.join("embeddings.db");
+        let target = to.join(name);
         conn.execute("VACUUM INTO ?1", [target.to_string_lossy()])
-            .context("cannot copy embeddings.db")?;
+            .with_context(|| format!("cannot copy {name}"))?;
     }
     Ok(())
 }

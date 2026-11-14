@@ -46,6 +46,10 @@ const RUNNING_SCAN: Duration = Duration::from_secs(2);
 /// load the model.
 const MODEL_WAIT: Duration = Duration::from_secs(120);
 
+/// The number of entries that the content thread adds to the content cache
+/// before it releases the locks.
+const CONTENT_CHUNK: usize = 4000;
+
 /// The number of project filters that a [`ListCache`] keeps. The cache
 /// forgets all lists when it reaches this number.
 const LIST_CACHE_PROJECTS: usize = 16;
@@ -180,7 +184,7 @@ impl Server {
         Server {
             inner: Arc::new(Inner {
                 store: RwLock::new(store),
-                content: Mutex::new(ContentCache::new()),
+                content: Mutex::new(ContentCache::default()),
                 summaries: Mutex::new(HashMap::new()),
                 embed: Mutex::new(Embedder::default()),
                 running: RwLock::new(RunningSessions::default()),
@@ -216,6 +220,7 @@ impl Server {
     pub fn start(poll: Duration, triage: Option<TriageConfig>) -> Server {
         let (tx, rx) = mpsc::channel();
         let server = Server::with_store(Store::default(), Some(tx));
+        *lock(&server.inner.content) = ContentCache::with_db();
         let triage = triage.and_then(|config| match Triage::new(config) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -348,6 +353,16 @@ impl Server {
                 next_load = Instant::now() + poll;
                 self.set_loading(false);
                 self.log_load(&stats, first_load);
+                // A load with changes leaves entries without searchable text.
+                if first_load || !stats.changed.is_empty() {
+                    let server = self.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("recap-content".into())
+                        .spawn(move || server.warm_content());
+                    if let Err(e) = spawned {
+                        log::warn!("content cache: cannot start the thread: {e}");
+                    }
+                }
                 first_load = false;
             }
 
@@ -529,6 +544,35 @@ impl Server {
         disconnected || load.pending == 0
     }
 
+    /// Add the searchable text of each entry that the content cache does not
+    /// hold. The function releases the locks after each [`CONTENT_CHUNK`]
+    /// entries, so a load or a search waits only for one chunk.
+    fn warm_content(&self) {
+        let started = Instant::now();
+        let (mut added, mut from_db, mut pairs, mut bytes) = (0usize, 0usize, 0usize, 0u64);
+        loop {
+            let store = read(&self.inner.store);
+            let mut cache = lock(&self.inner.content);
+            let (scan, chunk) = search::warm_content_cache(&store, &mut cache, CONTENT_CHUNK);
+            // A chunk that adds no text means that the cache is complete,
+            // or that the remaining entries failed.
+            if chunk == 0 {
+                break;
+            }
+            added += chunk;
+            from_db += scan.from_db;
+            pairs += scan.snapshots_read;
+            bytes += scan.bytes_read;
+        }
+        if added > 0 {
+            log::info!(
+                "content cache: {added} texts added in {} ({from_db} from the database, {pairs} snapshot pairs read ({}))",
+                crate::logger::ms(started.elapsed()),
+                crate::logger::bytes(bytes)
+            );
+        }
+    }
+
     /// Remove the cached values of the changed entries, and tell the clients.
     fn after_commit(&self, changed: &[EntryId], version: u64) {
         if changed.is_empty() {
@@ -660,8 +704,9 @@ fn log_search(
     let detail = match kind {
         SearchKind::Path => String::new(),
         SearchKind::Content => format!(
-            ", {} cached, {} snapshot pairs read ({})",
+            ", {} cached, {} from the database, {} snapshot pairs read ({})",
             scan.cached,
+            scan.from_db,
             scan.snapshots_read,
             crate::logger::bytes(scan.bytes_read)
         ),
