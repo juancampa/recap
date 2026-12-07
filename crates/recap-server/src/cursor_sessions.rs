@@ -312,8 +312,9 @@ impl CursorSessions {
 /// it; a file with another version gets a full rebuild. Version 2 stores the
 /// snapshot paths relative to the cache root. The migration in
 /// [`crate::cache`] changes a version 1 file. Version 3 adds the compaction
-/// entries and the subagent parent.
-const CACHE_VERSION: u32 = 3;
+/// entries and the subagent parent. Version 4 scans all the composers again,
+/// because version 3 found no response for a prompt of a 2026-10 client.
+const CACHE_VERSION: u32 = 4;
 
 /// The scan results, one per composer, in `~/.cache/recap/cursor/sessions.json`.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -574,16 +575,51 @@ fn read_composer_data(conn: &Connection, composer: &str, meta: &mut ComposerMeta
     if meta.parent.is_none() {
         meta.parent = subagent_parent(&v);
     }
-    if let Some(headers) = v.get("fullConversationHeadersOnly").and_then(|h| h.as_array()) {
-        meta.bubble_order = headers
-            .iter()
-            .filter_map(|h| {
-                let id = h.get("bubbleId").and_then(|b| b.as_str())?;
-                let kind = h.get("type").and_then(|t| t.as_i64())?;
-                Some((id.to_string(), kind))
-            })
-            .collect();
+    let inline = v
+        .get("fullConversationHeadersOnly")
+        .and_then(|h| h.as_array())
+        .filter(|h| !h.is_empty());
+    meta.bubble_order = match inline {
+        Some(headers) => bubble_order(headers),
+        None => read_header_chunks(conn, composer),
+    };
+}
+
+/// The `(bubbleId, type)` pairs of a list of conversation headers.
+fn bubble_order(headers: &[Value]) -> Vec<(String, i64)> {
+    headers
+        .iter()
+        .filter_map(|h| {
+            let id = h.get("bubbleId").and_then(|b| b.as_str())?;
+            let kind = h.get("type").and_then(|t| t.as_i64())?;
+            Some((id.to_string(), kind))
+        })
+        .collect()
+}
+
+/// The bubble order of a composer from a client of 2026-10 or later. That
+/// client writes an empty `fullConversationHeadersOnly` list. It writes the
+/// headers in rows `composerConvHeaders:<composerId>:<chunk>` instead, and
+/// each row holds a JSON array. The chunk number has six digits, so the key
+/// order is the chunk order.
+fn read_header_chunks(conn: &Connection, composer: &str) -> Vec<(String, i64)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT value FROM cursorDiskKV WHERE key >= ?1 AND key < ?2 ORDER BY key",
+    ) else {
+        return Vec::new();
+    };
+    let lower = format!("composerConvHeaders:{composer}:");
+    let upper = format!("composerConvHeaders:{composer};");
+    let Ok(rows) = stmt.query_map([&lower, &upper], |row| row.get::<_, Option<String>>(0)) else {
+        return Vec::new();
+    };
+    let mut order = Vec::new();
+    for value in rows.flatten().flatten() {
+        if let Ok(Value::Array(headers)) = serde_json::from_str::<Value>(&value) {
+            order.extend(bubble_order(&headers));
+        }
     }
+    order
 }
 
 /// The parent composer of a subagent, from the `subagentInfo` of a composer
@@ -1099,6 +1135,36 @@ mod tests {
         });
         assert_eq!(subagent_parent(&header).as_deref(), Some("parent"));
         assert_eq!(subagent_parent(&serde_json::json!({ "composerId": "x" })), None);
+    }
+
+    /// A client of 2026-10 or later writes an empty inline header list and
+    /// puts the headers in chunk rows. The bubble order comes from the chunk
+    /// rows, in chunk order. The rows of another composer do not count.
+    #[test]
+    fn the_bubble_order_comes_from_the_header_chunks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB)")
+            .unwrap();
+        let rows = [
+            ("composerData:c1", r#"{"name":"n","fullConversationHeadersOnly":[]}"#),
+            (
+                "composerConvHeaders:c1:000001",
+                r#"[{"bubbleId":"b3/t:toolu_1","type":2},{"bubbleId":"b4","type":2}]"#,
+            ),
+            (
+                "composerConvHeaders:c1:000000",
+                r#"[{"bubbleId":"b1","type":1},{"bubbleId":"b2","type":2}]"#,
+            ),
+            ("composerConvHeaders:c10:000000", r#"[{"bubbleId":"x","type":1}]"#),
+        ];
+        for (k, v) in rows {
+            conn.execute("INSERT INTO cursorDiskKV VALUES (?1, ?2)", [k, v]).unwrap();
+        }
+        let mut meta = ComposerMeta::default();
+        read_composer_data(&conn, "c1", &mut meta);
+        let order: Vec<(&str, i64)> =
+            meta.bubble_order.iter().map(|(id, k)| (id.as_str(), *k)).collect();
+        assert_eq!(order, [("b1", 1), ("b2", 2), ("b3/t:toolu_1", 2), ("b4", 2)]);
     }
 
     /// Non-hermetic smoke test against the local Cursor install. Ignored by
