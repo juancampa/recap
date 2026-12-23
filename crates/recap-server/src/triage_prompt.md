@@ -261,7 +261,9 @@ The run message lists the directories that you can use. Other directories need a
    Tell it to read the end of the transcript and to report if the session makes progress, repeats the same actions, or has an error.
    Use the report to decide if the session needs the user.
 8. Send a notification only when you add a critical item for the user, or when a session waits for a permission:
-   `hs -t 5 -c 'recapNotify("<title>", "<text>")'`
+   `hs -t 5 -c 'recapNotify("<title>", "<text>", "<path>")'`
+   A click on the notification opens `<path>` in the web UI.
+   For an item, the path is `/items#<item id>`. For a session that waits, the path is `/items?session=<chain id>`, with the full chain id.
    The text has a maximum of 80 characters. Do not use quote characters in the title or the text.
 9. Write `next-run`. Choose a delay that fits the state:
    a few minutes when a session waits for a permission, 10 to 30 minutes when a session is busy, and some hours when nothing changes.

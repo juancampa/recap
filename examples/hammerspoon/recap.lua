@@ -15,14 +15,18 @@ local M = {}
 
 local opts = {}
 
--- Open the triage web UI in the default browser.
-function M.openTriage()
-    hs.urlevent.openURL(opts.url or "http://127.0.0.1:7717/")
+-- Open the triage web UI in the default browser. `path` is the address of a
+-- view or of an object, for example "/items#<item id>". Without `path`, the
+-- function opens the Items view.
+function M.openTriage(path)
+    local base = (opts.url or "http://127.0.0.1:7717/"):gsub("/+$", "")
+    hs.urlevent.openURL(base .. (path or "/"))
 end
 
--- Show a notification. A click on the notification opens the triage web UI.
-function recapNotify(title, text)
-    hs.notify.new(function() M.openTriage() end, {
+-- Show a notification. A click on the notification opens `path` in the
+-- triage web UI.
+function recapNotify(title, text, path)
+    hs.notify.new(function() M.openTriage(path) end, {
         title = title,
         informativeText = text,
         withdrawAfter = 0,
@@ -32,7 +36,7 @@ end
 -- require("recap").bind({ "cmd", "alt" }, "q")
 function M.bind(mods, key, options)
     opts = options or {}
-    return hs.hotkey.bind(mods, key, M.openTriage)
+    return hs.hotkey.bind(mods, key, function() M.openTriage() end)
 end
 
 return M

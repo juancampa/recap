@@ -223,8 +223,16 @@ impl Checker {
             .collect();
         match new.as_slice() {
             [] => {}
-            [name] => notify("Triage check", &format!("Script {name} waits for your approval")),
-            names => notify("Triage checks", &format!("{} scripts wait for your approval", names.len())),
+            [name] => notify(
+                "Triage check",
+                &format!("Script {name} waits for your approval"),
+                &format!("/checks#{name}"),
+            ),
+            names => notify(
+                "Triage checks",
+                &format!("{} scripts wait for your approval", names.len()),
+                "/checks",
+            ),
         }
         if unapproved != self.unapproved {
             self.unapproved = unapproved;
@@ -359,7 +367,11 @@ impl Checker {
                     urgent: important,
                 });
                 if item.impact == Impact::Critical && after != Outcome::Done {
-                    notify("Critical item", &format!("{}: check is {}", item.text, outcome_word(after)));
+                    notify(
+                        "Critical item",
+                        &format!("{}: check is {}", item.text, outcome_word(after)),
+                        &item_path(&item.id),
+                    );
                 }
             }
             Kind::Event => {
@@ -374,7 +386,11 @@ impl Checker {
                         urgent: item.impact <= Impact::Normal,
                     });
                     if important {
-                        notify("Item missed its event", &format!("{}: {event}", item.text));
+                        notify(
+                            "Item missed its event",
+                            &format!("{}: {event}", item.text),
+                            &item_path(&item.id),
+                        );
                     }
                 } else if !matches!(after, Outcome::Done | Outcome::NotDone) {
                     notices.push(Notice {
@@ -421,7 +437,7 @@ impl Checker {
                 format!("item {} ({:?}) is not done, and it is due at {when}", item.id, item.impact)
             };
             if item.impact == Impact::Critical {
-                notify("Critical item due", &format!("{} at {when}", item.text));
+                notify("Critical item due", &format!("{} at {when}", item.text), &item_path(&item.id));
             }
             notices.push(Notice { item: item.id.clone(), text, urgent: true });
         }
@@ -551,17 +567,23 @@ fn tail(text: &str) -> String {
     format!("…{}", &text[start..])
 }
 
-/// Send a macOS notification through Hammerspoon. The function does not
-/// wait, because `hs` can take more than a minute.
-pub fn notify(title: &str, text: &str) {
+/// The address of an item in the web UI.
+fn item_path(id: &str) -> String {
+    format!("/items#{id}")
+}
+
+/// Send a macOS notification through Hammerspoon. A click on the
+/// notification opens `path` in the web UI. The function does not wait,
+/// because `hs` can take more than a minute.
+pub fn notify(title: &str, text: &str, path: &str) {
     let clean = |s: &str| -> String {
         s.chars()
             .filter(|c| !matches!(c, '"' | '\'' | '\\' | '\n'))
             .take(80)
             .collect()
     };
-    let lua = format!("recapNotify(\"{}\", \"{}\")", clean(title), clean(text));
-    log::info!("checks: notify {title}: {text}");
+    let lua = format!("recapNotify(\"{}\", \"{}\", \"{path}\")", clean(title), clean(text));
+    log::info!("checks: notify {title}: {text} ({path})");
     // launchd gives the server a short PATH without `hs`.
     match Command::new("hs")
         .env("PATH", crate::triage::child_path())

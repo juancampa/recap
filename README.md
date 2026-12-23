@@ -161,6 +161,7 @@ Then the order is the impact, then an item whose session waits for you now, then
 The server starts a triage run without a session stop in these cases:
 the check outcome of a critical or high item changes, the event of an item occurs before the item is done, or the due time of a critical or high item comes near.
 For a critical item, the server also sends a notification through Hammerspoon.
+A click on a notification opens the web UI and shows the item, the session or the check script of the notification.
 
 The server runs a check script only after you approve it, in the Checks view of the web UI or with this command:
 
