@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS changes (
     id TEXT NOT NULL,
     field TEXT NOT NULL,
     old TEXT,
-    new TEXT
+    new TEXT,
+    session TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -73,7 +74,7 @@ pub fn db_path(dir: &Path) -> PathBuf {
 }
 
 /// `<dir>.<suffix>`, next to `dir`.
-fn sibling(dir: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sibling(dir: &Path, suffix: &str) -> PathBuf {
     let name = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -113,6 +114,10 @@ impl TriageStore {
         conn.execute_batch(SCHEMA)?;
         // The earlier name of the actor `triagent` was `agent`.
         conn.execute("UPDATE changes SET actor = 'triagent' WHERE actor = 'agent'", [])?;
+        // A database of an earlier version has no `session` column.
+        if !conn.prepare("SELECT 1 FROM pragma_table_info('changes') WHERE name = 'session'")?.exists([])? {
+            conn.execute("ALTER TABLE changes ADD COLUMN session TEXT", [])?;
+        }
         Ok(TriageStore { conn: Mutex::new(conn) })
     }
 
@@ -166,26 +171,32 @@ impl TriageStore {
         for (field, old, new) in [("check_run", &old.check, &results.check), ("event_run", &old.event, &results.event)] {
             let outcome = |run: &Option<recap_api::triage::CheckRun>| run.as_ref().and_then(|r| serde_json::to_string(&r.outcome).ok());
             if outcome(old) != outcome(new) {
-                conn.execute(
-                    "INSERT INTO changes (at, actor, kind, id, field, old, new) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![Local::now().to_rfc3339(), actor_word(Actor::Runner), ITEM, id, field, outcome(old), outcome(new)],
-                )?;
+                let runner = Author { actor: Actor::Runner, session: None };
+                record(&conn, runner, Local::now(), ITEM, id, field, outcome(old), outcome(new))?;
             }
         }
         bump(&conn)?;
         Ok(())
     }
 
-    /// Do each operation of `batch` for `actor`. An operation that is not
-    /// valid changes nothing and gives an error. The other operations of
-    /// the batch are not affected.
+    /// Do each operation of `batch` for `actor`, outside of a Claude Code
+    /// session. See [`TriageStore::apply_in_session`].
     pub fn apply(&self, actor: Actor, batch: &Batch) -> BatchResult {
+        self.apply_in_session(actor, None, batch)
+    }
+
+    /// Do each operation of `batch` for `actor`. `session` is the Claude
+    /// Code session that sent the batch, and each change row records it.
+    /// An operation that is not valid changes nothing and gives an error.
+    /// The other operations of the batch are not affected.
+    pub fn apply_in_session(&self, actor: Actor, session: Option<&str>, batch: &Batch) -> BatchResult {
         let conn = self.conn();
         let now = Local::now();
+        let author = Author { actor, session };
         let errors: Vec<Option<String>> = batch
             .ops
             .iter()
-            .map(|op| apply_op(&conn, actor, op, now).err().map(|e| e.to_string()))
+            .map(|op| apply_op(&conn, author, op, now).err().map(|e| e.to_string()))
             .collect();
         if errors.iter().any(Option::is_none) {
             if let Err(e) = bump(&conn) {
@@ -219,7 +230,7 @@ impl TriageStore {
 
     fn changes(&self, filter: &str, params: impl rusqlite::Params) -> Vec<Change> {
         let conn = self.conn();
-        let sql = format!("SELECT seq, at, actor, kind, id, field, old, new FROM changes WHERE {filter}");
+        let sql = format!("SELECT seq, at, actor, kind, id, field, old, new, session FROM changes WHERE {filter}");
         let Ok(mut statement) = conn.prepare(&sql) else {
             return Vec::new();
         };
@@ -234,6 +245,7 @@ impl TriageStore {
                     // `agent` is the earlier name of this actor.
                     _ => Actor::Triagent,
                 },
+                session: r.get(8)?,
                 kind: r.get(3)?,
                 id: r.get(4)?,
                 field: r.get(5)?,
@@ -454,7 +466,7 @@ fn merged(old: Option<&Map<String, Value>>, key: &str, id: &str, set: &Map<Strin
 /// Write the object and one change row for each field that differs.
 fn save<T: serde::Serialize>(
     conn: &Connection,
-    actor: Actor,
+    author: Author,
     kind: &str,
     id: &str,
     old: Option<&Map<String, Value>>,
@@ -466,29 +478,18 @@ fn save<T: serde::Serialize>(
     let value = serde_json::to_value(new)?;
     let fields = value.as_object().cloned().unwrap_or_default();
     put(conn, kind, id, &value)?;
-    let record = |field: &str, old: Option<&Value>, new: Option<&Value>| {
-        conn.execute(
-            "INSERT INTO changes (at, actor, kind, id, field, old, new) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                now.to_rfc3339(),
-                actor_word(actor),
-                kind,
-                id,
-                field,
-                old.map(Value::to_string),
-                new.map(Value::to_string)
-            ],
-        )
+    let change = |field: &str, old: Option<&Value>, new: Option<&Value>| {
+        record(conn, author, now, kind, id, field, old.map(Value::to_string), new.map(Value::to_string))
     };
     match old {
         None => {
-            record("", None, Some(&value))?;
+            change("", None, Some(&value))?;
         }
         Some(old) => {
             let names: std::collections::BTreeSet<&String> = old.keys().chain(fields.keys()).collect();
             for name in names {
                 if old.get(name) != fields.get(name) {
-                    record(name, old.get(name), fields.get(name))?;
+                    change(name, old.get(name), fields.get(name))?;
                 }
             }
         }
@@ -496,8 +497,34 @@ fn save<T: serde::Serialize>(
     Ok(())
 }
 
-fn apply_op(conn: &Connection, actor: Actor, op: &Op, now: DateTime<Local>) -> anyhow::Result<()> {
-    let triagent = actor == Actor::Triagent;
+/// Who makes a change: the actor, and for triagent the Claude Code
+/// session of the run or of the chat reply.
+#[derive(Clone, Copy)]
+struct Author<'a> {
+    actor: Actor,
+    session: Option<&'a str>,
+}
+
+/// Write one change row. `old` and `new` are JSON texts.
+#[allow(clippy::too_many_arguments)]
+fn record(
+    conn: &Connection,
+    author: Author,
+    now: DateTime<Local>,
+    kind: &str,
+    id: &str,
+    field: &str,
+    old: Option<String>,
+    new: Option<String>,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO changes (at, actor, session, kind, id, field, old, new) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![now.to_rfc3339(), actor_word(author.actor), author.session, kind, id, field, old, new],
+    )
+}
+
+fn apply_op(conn: &Connection, author: Author, op: &Op, now: DateTime<Local>) -> anyhow::Result<()> {
+    let triagent = author.actor == Actor::Triagent;
     match op {
         Op::Item { id, set } => {
             anyhow::ensure!(valid_id(id), "the item id `{id}` is not valid: use letters, digits, `.`, `_` and `-`");
@@ -535,17 +562,14 @@ fn apply_op(conn: &Connection, actor: Actor, op: &Op, now: DateTime<Local>) -> a
                     "an item of the user cannot be `claimed`: give it a `check`, or the user confirms it"
                 );
             }
-            save(conn, actor, ITEM, id, old.as_ref(), &item, now)
+            save(conn, author, ITEM, id, old.as_ref(), &item, now)
         }
         Op::DeleteItem { id } => {
             anyhow::ensure!(!triagent, "only the user deletes an item: set the status `dropped` and give the reason in `note`");
             let old = get(conn, ITEM, id)?.with_context(|| format!("no item `{id}`"))?;
             delete(conn, ITEM, id)?;
             delete(conn, RESULT, id)?;
-            conn.execute(
-                "INSERT INTO changes (at, actor, kind, id, field, old) VALUES (?1, ?2, ?3, ?4, '', ?5)",
-                params![now.to_rfc3339(), actor_word(actor), ITEM, id, Value::Object(old).to_string()],
-            )?;
+            record(conn, author, now, ITEM, id, "", Some(Value::Object(old).to_string()), None)?;
             Ok(())
         }
         Op::Session { chain, set } => {
@@ -560,7 +584,7 @@ fn apply_op(conn: &Connection, actor: Actor, op: &Op, now: DateTime<Local>) -> a
                 let was = old.as_ref().and_then(|o| o.get("muted_turn")).and_then(Value::as_u64);
                 anyhow::ensure!(note.muted_turn.map(|t| t as u64) == was, "only the user changes `muted_turn`");
             }
-            save(conn, actor, SESSION, chain, old.as_ref(), &note, now)
+            save(conn, author, SESSION, chain, old.as_ref(), &note, now)
         }
         Op::Topic { id, set } => {
             anyhow::ensure!(
@@ -571,7 +595,7 @@ fn apply_op(conn: &Connection, actor: Actor, op: &Op, now: DateTime<Local>) -> a
             let fields = merged(old.as_ref(), "id", id, set)?;
             let topic: Topic = serde_json::from_value(Value::Object(fields)).context("the topic is not valid")?;
             anyhow::ensure!(!topic.title.trim().is_empty(), "`title` is empty");
-            save(conn, actor, TOPIC, id, old.as_ref(), &topic, now)
+            save(conn, author, TOPIC, id, old.as_ref(), &topic, now)
         }
         Op::DeleteTopic { id } => {
             let old = get(conn, TOPIC, id)?.with_context(|| format!("no topic `{id}`"))?;
@@ -579,10 +603,7 @@ fn apply_op(conn: &Connection, actor: Actor, op: &Op, now: DateTime<Local>) -> a
                 || all::<Item>(conn, ITEM).iter().any(|i| i.topic.as_deref() == Some(id));
             anyhow::ensure!(!used, "a session or an item uses the topic `{id}`");
             delete(conn, TOPIC, id)?;
-            conn.execute(
-                "INSERT INTO changes (at, actor, kind, id, field, old) VALUES (?1, ?2, ?3, ?4, '', ?5)",
-                params![now.to_rfc3339(), actor_word(actor), TOPIC, id, Value::Object(old).to_string()],
-            )?;
+            record(conn, author, now, TOPIC, id, "", Some(Value::Object(old).to_string()), None)?;
             Ok(())
         }
     }
@@ -858,6 +879,31 @@ mod tests {
         // A `null` removes the field.
         store.apply(Actor::User, &batch(json!([item_op("a", json!({"note": null}))])));
         assert_eq!(store.items()[0].note, "");
+    }
+
+    #[test]
+    fn a_change_row_names_the_session_of_triagent() {
+        let store = TriageStore::in_memory().unwrap();
+        let make = batch(json!([item_op("a", json!({"owner": "agent", "text": "Fix it", "impact": "low"}))]));
+        store.apply_in_session(Actor::Triagent, Some("run-1"), &make);
+        store.apply(Actor::User, &batch(json!([item_op("a", json!({"note": "n"}))])));
+        let sessions: Vec<Option<String>> = store.changes_after(0, 10).into_iter().map(|c| c.session).collect();
+        assert_eq!(sessions, [Some("run-1".to_string()), None]);
+    }
+
+    #[test]
+    fn the_store_adds_the_session_column_to_an_earlier_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL,
+                kind TEXT NOT NULL, id TEXT NOT NULL, field TEXT NOT NULL, old TEXT, new TEXT);
+             INSERT INTO changes (at, actor, kind, id, field) VALUES ('2026-12-01T00:00:00-05:00', 'triagent', 'item', 'a', '');",
+        )
+        .unwrap();
+        let store = TriageStore::from_connection(conn).unwrap();
+        assert_eq!(store.changes_after(0, 10)[0].session, None);
+        store.apply_in_session(Actor::Triagent, Some("run-2"), &batch(json!([item_op("b", json!({"owner": "agent", "text": "T", "impact": "low"}))])));
+        assert_eq!(store.changes_after(1, 10)[0].session.as_deref(), Some("run-2"));
     }
 
     #[test]

@@ -358,7 +358,7 @@ impl Triage {
     }
 
     fn start(&self, prompt: &str, repo_dirs: &BTreeSet<PathBuf>, info: TriageRun) -> anyhow::Result<Run> {
-        let mut child = agent_command(&self.config, repo_dirs, info.model)
+        let mut child = agent_command(&self.config, repo_dirs, info.model, &info.session_id)?
             // The clients find the transcript of the run by this id.
             .args(["--session-id", &info.session_id])
             .stdin(Stdio::piped())
@@ -402,11 +402,32 @@ impl Triage {
     }
 }
 
+/// The curl configuration of triagent. With it, each `curl` call of a
+/// triagent process sends the session id of the process in the header
+/// `X-Recap-Session`, so the server can record which run made a change.
+/// The variable `RECAP_TRIAGE_SESSION` holds the session id.
+const CURLRC: &str = "variable = %RECAP_TRIAGE_SESSION\nexpand-header = \"X-Recap-Session: {{RECAP_TRIAGE_SESSION}}\"\n";
+
 /// The `claude -p` command of triagent, for a run and for a chat
-/// reply. The caller adds the session option, and writes the prompt to
-/// stdin: `--allowedTools` takes all the arguments that follow it, so the
-/// prompt cannot be an argument.
-pub(crate) fn agent_command(config: &TriageConfig, repo_dirs: &BTreeSet<PathBuf>, model: Model) -> Command {
+/// reply in the Claude Code session `session`. The caller adds the
+/// session option, and writes the prompt to stdin: `--allowedTools` takes
+/// all the arguments that follow it, so the prompt cannot be an argument.
+///
+/// The function writes the curl configuration (see [`CURLRC`]) to
+/// `<dir>.curl/.curlrc`. The directory is next to the triage directory, so
+/// triagent cannot change the file.
+pub(crate) fn agent_command(
+    config: &TriageConfig,
+    repo_dirs: &BTreeSet<PathBuf>,
+    model: Model,
+    session: &str,
+) -> std::io::Result<Command> {
+    let curl_home = crate::triage_store::sibling(&config.dir, "curl");
+    std::fs::create_dir_all(&curl_home)?;
+    let curlrc = curl_home.join(".curlrc");
+    if std::fs::read_to_string(&curlrc).ok().as_deref() != Some(CURLRC) {
+        std::fs::write(&curlrc, CURLRC)?;
+    }
     let mut command = Command::new(&config.claude);
     command
         .current_dir(&config.dir)
@@ -421,8 +442,10 @@ pub(crate) fn agent_command(config: &TriageConfig, repo_dirs: &BTreeSet<PathBuf>
         // list of tools.
         .arg(format!("--allowedTools={}", allowed_tools(config.port, repo_dirs)))
         .env("PATH", child_path())
-        .env("RECAP_URL", format!("http://127.0.0.1:{}", config.port));
-    command
+        .env("RECAP_URL", format!("http://127.0.0.1:{}", config.port))
+        .env("CURL_HOME", &curl_home)
+        .env("RECAP_TRIAGE_SESSION", session);
+    Ok(command)
 }
 
 fn short(id: &str) -> &str {

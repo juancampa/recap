@@ -2,7 +2,7 @@
 // frame. The views are in views.js and the chat is in chat.js.
 
 import { html, render, useState, useEffect, useRef, useCallback, useMemo } from '/web/vendor/preact.js';
-import { ItemsView, ChecksView, ActivityView, SessionPanel, RefPopover } from '/web/views.js';
+import { ItemsView, ChecksView, ActivityView, SessionPanel, TranscriptPanel, RefPopover } from '/web/views.js';
 import { Chat } from '/web/chat.js';
 import { lookup, setTopicColors } from '/web/text.js';
 
@@ -135,6 +135,8 @@ const RELOADED = Boolean(navigation && navigation.type === 'reload');
 //   ?session=<chain> the session in the session panel, with `&turn=<n>`.
 //                    `&ref=<item>/<index>` names a reference of an item:
 //                    the panel marks the quote of the reference
+//   ?transcript=<id> the Claude Code session in the transcript panel, for
+//                    example a triagent run
 //   #<id>            the object that the view shows and marks: an item in
 //                    the Items view (`#topic:<id>` shows the group of a
 //                    topic), and a script in the Checks view
@@ -158,6 +160,7 @@ function readRoute() {
     session: url.searchParams.get('session') || null,
     turn: Number(url.searchParams.get('turn')) || null,
     ref: url.searchParams.get('ref') || null,
+    transcript: url.searchParams.get('transcript') || null,
     hash,
   };
 }
@@ -169,6 +172,7 @@ function routeUrl(route) {
   if (route.session) query.set('session', route.session);
   if (route.session && route.turn) query.set('turn', String(route.turn));
   if (route.session && route.turn && route.ref) query.set('ref', route.ref);
+  if (route.transcript) query.set('transcript', route.transcript);
   const text = query.toString();
   return `/${route.view}${text ? `?${text}` : ''}${route.hash ? `#${encodeURIComponent(route.hash)}` : ''}`;
 }
@@ -337,11 +341,13 @@ function App() {
       setItem: (id, set) => apply([{ op: 'item', id, set }]),
       setSession: (chain, set) => apply([{ op: 'session', chain, set }]),
       // `ref` names a reference of an item, as `<item>/<index>`.
-      openSession: (chain, turn, ref) => go({ session: chain, turn: turn || null, ref: (turn && ref) || null }),
+      openSession: (chain, turn, ref) => go({ session: chain, turn: turn || null, ref: (turn && ref) || null, transcript: null }),
+      // Show the transcript of a Claude Code session in the panel.
+      openTranscript: (session) => go({ transcript: session, session: null, turn: null, ref: null }),
       // Show the session panel with `text` in its prompt input.
       writePrompt: (chain, text) => {
         setWritten({ chain, text });
-        go({ session: chain, turn: null, ref: null });
+        go({ session: chain, turn: null, ref: null, transcript: null });
       },
       showItem: (id) => go({ view: 'items', q: '', hash: id }),
       showTopic: (id) => go({ view: 'items', group: 'topic', q: '', hash: `topic:${id}` }),
@@ -439,14 +445,14 @@ function App() {
     window.addEventListener('pointercancel', stop);
   };
 
-  const openView = (id) => go({ view: id, q: '', hash: '', session: null, turn: null });
+  const openView = (id) => go({ view: id, q: '', hash: '', session: null, turn: null, transcript: null });
 
   // The keys of the page. The views handle their own keys.
   useEffect(() => {
     const onKey = (event) => {
       const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName);
       if (event.key === 'Escape') {
-        if (route.session) go({ session: null, turn: null });
+        if (route.session || route.transcript) go({ session: null, turn: null, transcript: null });
         else if (typing) event.target.blur();
         return;
       }
@@ -459,7 +465,7 @@ function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [route.session]);
+  }, [route.session, route.transcript]);
 
   if (error && !state) {
     return html`<div class="note" style="padding:40px">
@@ -532,6 +538,11 @@ function App() {
         html`<div class="resizer" onPointerDown=${resize} title="Move to change the width of the session panel"></div>
           <${SessionPanel} key=${route.session} ctx=${ctx} chain=${route.session} turn=${route.turn} refName=${route.ref}
             written=${written} width=${panelWidth} close=${() => go({ session: null, turn: null, ref: null })} />`}
+        ${route.transcript &&
+        !route.session &&
+        html`<div class="resizer" onPointerDown=${resize} title="Move to change the width of the transcript panel"></div>
+          <${TranscriptPanel} key=${route.transcript} ctx=${ctx} session=${route.transcript} width=${panelWidth}
+            close=${() => go({ transcript: null })} />`}
         ${chatOpen && html`<${Chat} ctx=${ctx} handle=${chat} events=${chatEvents} />`}
       </div>
       ${hover && html`<${RefPopover} ctx=${ctx} hover=${hover} />`}

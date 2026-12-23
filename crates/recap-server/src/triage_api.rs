@@ -228,9 +228,10 @@ impl Server {
         })
     }
 
-    /// Do the operations of `batch` for `actor`. An item operation with a
-    /// reference whose quote is not in its turn changes nothing.
-    pub fn triage_apply(&self, actor: Actor, batch: &Batch) -> ApiResult<BatchResult> {
+    /// Do the operations of `batch` for `actor`. `session` is the Claude
+    /// Code session of triagent that sent the batch. An item operation with
+    /// a reference whose quote is not in its turn changes nothing.
+    pub fn triage_apply(&self, actor: Actor, session: Option<&str>, batch: &Batch) -> ApiResult<BatchResult> {
         let handle = self.handle()?;
         let refused: Vec<Option<String>> = batch
             .ops
@@ -241,7 +242,7 @@ impl Server {
             })
             .collect();
         let accepted = Batch { ops: batch.ops.iter().zip(&refused).filter(|(_, e)| e.is_none()).map(|(op, _)| op.clone()).collect() };
-        let done = handle.store.apply(actor, &accepted);
+        let done = handle.store.apply_in_session(actor, session, &accepted);
         // The errors of the store, at the places of their operations.
         let mut errors = done.errors.into_iter();
         let result = BatchResult {
@@ -263,6 +264,16 @@ impl Server {
             (Some(actor), Some(to)) => store.changes_between(actor, after, to),
             _ => store.changes_after(after, 500),
         })
+    }
+
+    /// The steps of the transcript of the Claude Code session `session`,
+    /// for example a triagent run.
+    pub fn triage_transcript(&self, session: &str) -> ApiResult<Vec<recap_api::triage::TranscriptStep>> {
+        let dir = crate::claude::projects_dir()
+            .ok_or_else(|| ApiError("the Claude Code projects directory does not exist".to_string()))?;
+        let text = crate::claude::session_transcript(&dir, &crate::claude::archive_dir(), session)
+            .map_err(|e| ApiError(e.to_string()))?;
+        Ok(crate::claude::transcript_steps(&text))
     }
 
     /// All the check scripts, with the text of each script.
@@ -502,7 +513,7 @@ fn run_reply(
     repo_dirs: &BTreeSet<PathBuf>,
     reply: &mut ChatMessage,
 ) -> anyhow::Result<()> {
-    let mut command = triage::agent_command(&handle.config, repo_dirs, model);
+    let mut command = triage::agent_command(&handle.config, repo_dirs, model, session)?;
     // Each text delta of the reply is one event.
     command.arg("--include-partial-messages");
     if first {

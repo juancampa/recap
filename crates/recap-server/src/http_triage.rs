@@ -14,7 +14,7 @@
 use crate::server::Server;
 use crate::triage_api::StateQuery;
 use axum::extract::{Path as UrlPath, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -26,6 +26,10 @@ use std::path::PathBuf;
 
 /// The header of the token of the `/ui/` routes.
 const TOKEN_HEADER: &str = "x-recap-token";
+/// The header of the Claude Code session of triagent. The curl
+/// configuration of each triagent process adds it (see
+/// `triage::agent_command`).
+const SESSION_HEADER: &str = "x-recap-session";
 /// The text in `index.html` that the server replaces with the token.
 const TOKEN_PLACEHOLDER: &str = "__RECAP_TOKEN__";
 
@@ -77,6 +81,7 @@ pub fn router(server: Server, web_dir: WebDir) -> Router<Server> {
     let ui = Router::new()
         .route("/apply", post(ui_apply))
         .route("/changes", get(changes))
+        .route("/transcripts/{session}", get(transcript))
         .route("/checks", get(checks))
         .route("/checks/{name}/approve", post(approve))
         .route("/sessions/{chain}/focus", post(focus))
@@ -141,18 +146,24 @@ async fn state(State(s): State<Server>, Query(query): Query<StateQuery>) -> Resu
 
 /// The body is JSON with any content type, because `curl -d` sends
 /// `application/x-www-form-urlencoded`.
-async fn apply(server: Server, actor: Actor, body: String) -> Result<Response, Response> {
+async fn apply(server: Server, actor: Actor, session: Option<String>, body: String) -> Result<Response, Response> {
     let batch: Batch = serde_json::from_str(&body)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("the batch is not valid JSON: {e}")))?;
-    Ok(Json(blocking(server, move |s| s.triage_apply(actor, &batch)).await?).into_response())
+    Ok(Json(blocking(server, move |s| s.triage_apply(actor, session.as_deref(), &batch)).await?).into_response())
 }
 
-async fn agent_apply(State(s): State<Server>, body: String) -> Result<Response, Response> {
-    apply(s, Actor::Triagent, body).await
+async fn agent_apply(State(s): State<Server>, headers: HeaderMap, body: String) -> Result<Response, Response> {
+    let session = headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    apply(s, Actor::Triagent, session, body).await
 }
 
 async fn ui_apply(State(s): State<Server>, body: String) -> Result<Response, Response> {
-    apply(s, Actor::User, body).await
+    apply(s, Actor::User, None, body).await
 }
 
 #[derive(Deserialize)]
@@ -165,6 +176,10 @@ struct ChangesQuery {
 
 async fn changes(State(s): State<Server>, Query(q): Query<ChangesQuery>) -> Result<Response, Response> {
     Ok(Json(blocking(s, move |s| s.triage_changes(q.after, q.to, q.actor)).await?).into_response())
+}
+
+async fn transcript(State(s): State<Server>, UrlPath(session): UrlPath<String>) -> Result<Response, Response> {
+    Ok(Json(blocking(s, move |s| s.triage_transcript(&session)).await?).into_response())
 }
 
 async fn checks(State(s): State<Server>) -> Result<Response, Response> {

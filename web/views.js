@@ -843,8 +843,111 @@ export function changeLabel(ctx, change) {
   return change.id;
 }
 
+// The groups of `changes` (newest first) for the Activity view. All the
+// changes of one Claude Code session of triagent are in one group. The
+// other changes make one group for each sequence of changes of one actor.
+function changeGroups(changes) {
+  const groups = [];
+  const bySession = new Map();
+  let last = null;
+  for (const c of changes) {
+    if (c.session) {
+      let group = bySession.get(c.session);
+      if (!group) {
+        group = { key: `s:${c.session}`, actor: c.actor, session: c.session, changes: [] };
+        bySession.set(c.session, group);
+        groups.push(group);
+      }
+      group.changes.push(c);
+      last = null;
+    } else {
+      if (!last || last.actor !== c.actor) {
+        last = { key: `a:${c.seq}`, actor: c.actor, session: null, changes: [] };
+        groups.push(last);
+      }
+      last.changes.push(c);
+    }
+  }
+  return groups;
+}
+
+const actorName = (actor) => (actor === 'user' ? 'you' : actor === 'runner' ? 'check runner' : actor);
+
+// The full value of one side of a change: a text, or formatted JSON.
+function ChangeValue({ value }) {
+  if (value === undefined || value === null) return html`<span class="none">∅</span>`;
+  const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+  return html`<pre class="value">${text}</pre>`;
+}
+
+// The details of a change: each field of a new or a deleted object, or the
+// old and the new value of a field.
+function ChangeDetail({ change }) {
+  if (!change.field) {
+    const object = change.new !== undefined ? change.new : change.old;
+    const fields = object && typeof object === 'object' ? Object.entries(object) : [];
+    return html`<div class="cdetail">
+      <div class="note">${change.new !== undefined ? 'The new object' : 'The deleted object'}</div>
+      <div class="cfields">
+        ${fields.map(([k, v]) => html`<div class="k">${k}</div><div><${ChangeValue} value=${v} /></div>`)}
+      </div>
+    </div>`;
+  }
+  return html`<div class="cdetail">
+    <div class="cfields">
+      <div class="k">before</div><div><${ChangeValue} value=${change.old} /></div>
+      <div class="k">after</div><div><${ChangeValue} value=${change.new} /></div>
+    </div>
+  </div>`;
+}
+
+function ChangeGroup({ ctx, group, title, newAfter }) {
+  const [open, setOpen] = useState(() => new Set());
+  const toggle = (seq) => {
+    const next = new Set(open);
+    if (next.has(seq)) next.delete(seq);
+    else next.add(seq);
+    setOpen(next);
+  };
+  const all = open.size === group.changes.length;
+  const first = group.changes[group.changes.length - 1];
+  const lastChange = group.changes[0];
+  return html`
+    <section class="cgroup">
+      <header>
+        <span class="who">${actorName(group.actor)}</span>
+        ${group.session && html`<span class="run">${title}</span>`}
+        <span class="when">${clock(first.at)}${first.at !== lastChange.at ? ` – ${clock(lastChange.at)}` : ''}</span>
+        <span class="count">${group.changes.length} ${group.changes.length === 1 ? 'change' : 'changes'}</span>
+        <span class="spacer"></span>
+        <button class="plain" onClick=${() => setOpen(all ? new Set() : new Set(group.changes.map((c) => c.seq)))}>
+          ${all ? 'Collapse all' : 'Expand all'}
+        </button>
+        ${group.session &&
+        html`<button onClick=${() => ctx.openTranscript(group.session)} title="Show the transcript of the Claude Code session that made these changes">
+          Transcript
+        </button>`}
+      </header>
+      <div class="list">
+        ${group.changes.map(
+          (c) => html`<div class=${`change ${newAfter !== null && c.seq > newAfter ? 'new' : ''} ${open.has(c.seq) ? 'open' : ''}`} key=${c.seq}>
+            <div class="crow" onClick=${() => toggle(c.seq)} title="Show or hide the full values">
+              <span class="tw">${open.has(c.seq) ? '▾' : '▸'}</span>
+              <span class="when">${clock(c.at)}</span>
+              <span class="oid" title=${c.id} onClick=${(e) => (e.stopPropagation(), showChange(ctx, c))}>${changeLabel(ctx, c)}</span>
+              <span class="what"><${ChangeText} change=${c} /></span>
+            </div>
+            ${open.has(c.seq) && html`<${ChangeDetail} change=${c} />`}
+          </div>`,
+        )}
+      </div>
+    </section>
+  `;
+}
+
 export function ActivityView({ ctx, seen, setSeen }) {
   const [changes, setChanges] = useState(null);
+  const [threads, setThreads] = useState([]);
   const [actor, setActor] = useState('all');
   // The changes after this number are new for the user.
   const seenAtOpen = useRef(seen);
@@ -857,9 +960,16 @@ export function ActivityView({ ctx, seen, setSeen }) {
       },
       (e) => ctx.say(e.message, true),
     );
+    // A chat reply of triagent is also a Claude Code session.
+    api.ui('/chat/threads').then(setThreads, () => {});
   }, [last]);
   if (!changes) return html`<div class="note">Loading…</div>`;
   const shown = changes.filter((c) => actor === 'all' || c.actor === actor);
+  const groups = changeGroups(shown);
+  const titleOf = (session) => {
+    const thread = threads.find((t) => t.session_id === session);
+    return thread ? `chat: ${thread.title}` : `run ${short(session)}`;
+  };
   return html`
     <div class="toolbar">
       <div class="seg">
@@ -870,20 +980,84 @@ export function ActivityView({ ctx, seen, setSeen }) {
           ['runner', 'Check runner'],
         ].map(([a, label]) => html`<button class=${actor === a ? 'on' : ''} onClick=${() => setActor(a)}>${label}</button>`)}
       </div>
-      <span class="age" style="width:auto">The last ${changes.length} changes of the triage data, newest first.</span>
+      <span class="age" style="width:auto">The last ${changes.length} changes of the triage data, newest first. Click a change to show its full values.</span>
     </div>
     ${shown.length === 0 && html`<div class="note">No change.</div>`}
-    ${shown.length > 0 &&
-    html`<div class="list">
-      ${shown.map(
-        (c) => html`<div class=${`change ${seenAtOpen.current !== null && c.seq > seenAtOpen.current ? 'new' : ''}`} key=${c.seq}>
-          <span class="when">${clock(c.at)}</span>
-          <span class="who">${c.actor === 'user' ? 'you' : c.actor === 'runner' ? 'check runner' : c.actor}</span>
-          <span class="oid" title=${c.id} onClick=${() => showChange(ctx, c)}>${changeLabel(ctx, c)}</span>
-          <span class="what" title=${c.field ? `${brief(c.old)} → ${brief(c.new)}` : ''}><${ChangeText} change=${c} /></span>
-        </div>`,
-      )}
-    </div>`}
+    ${groups.map(
+      (g) => html`<${ChangeGroup} key=${g.key} ctx=${ctx} group=${g} title=${g.session ? titleOf(g.session) : ''} newAfter=${seenAtOpen.current} />`,
+    )}
+  `;
+}
+
+// ── The transcript panel ──────────────────────────────────────────────────
+
+// The detail of a tool call on one line: the description, the command,
+// the file or the pattern.
+const toolDetail = (input) => {
+  const value = ['description', 'command', 'file_path', 'pattern', 'prompt'].map((k) => input && input[k]).find((v) => typeof v === 'string');
+  return value ? value.split(/\s+/).join(' ') : '';
+};
+
+function ToolStep({ step }) {
+  const command = step.input && typeof step.input.command === 'string' ? step.input.command : null;
+  const rest = command !== null ? Object.fromEntries(Object.entries(step.input).filter(([k]) => k !== 'command')) : step.input;
+  return html`
+    <details class=${`tool ${step.error ? 'error' : ''}`}>
+      <summary>
+        <span class="name">${step.name}</span>
+        <span class="detail">${toolDetail(step.input)}</span>
+        ${step.error && html`<span class="pill crit">error</span>`}
+        ${step.output === null || step.output === undefined ? html`<span class="pill">no result</span>` : ''}
+      </summary>
+      ${command !== null && html`<pre class="value">${command}</pre>`}
+      ${rest && Object.keys(rest).length > 0 && html`<pre class="value">${JSON.stringify(rest, null, 2)}</pre>`}
+      ${step.output !== null && step.output !== undefined && html`<div class="note">Result</div><pre class="value out">${step.output}</pre>`}
+    </details>
+  `;
+}
+
+// The steps of the transcript of a Claude Code session: the prompts, the
+// texts, the thinking and the tool calls of the agent.
+export function TranscriptPanel({ ctx, session, width, close }) {
+  const [steps, setSteps] = useState(null);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    let live = true;
+    setSteps(null);
+    setError(null);
+    api.ui(`/transcripts/${encodeURIComponent(session)}`).then(
+      (s) => live && setSteps(s),
+      (e) => live && setError(e.message),
+    );
+    return () => (live = false);
+  }, [session]);
+  const tools = steps ? steps.filter((s) => s.type === 'tool').length : 0;
+  return html`
+    <div class="drawer transcript" style=${`width:${width}px`} onClick=${ctx.onRef}>
+      <header>
+        <h2>Transcript of ${short(session)}</h2>
+        <span class="spacer"></span>
+        <button class="plain" onClick=${() => navigator.clipboard && navigator.clipboard.writeText(session)} title="Copy the session id">Copy id</button>
+        <button class="plain" onClick=${close} title="Close (Esc)">✕</button>
+      </header>
+      ${steps && html`<div class="sub">${steps.length} steps, ${tools} tool calls${steps.length > 0 && steps[0].at ? `, from ${clock(steps[0].at)}` : ''}</div>`}
+      <div class="turns">
+        ${error && html`<div class="note">${error}</div>`}
+        ${!steps && !error && html`<div class="note">Loading…</div>`}
+        ${steps && steps.length === 0 && html`<div class="note">The transcript has no step.</div>`}
+        ${steps &&
+        steps.map((step, i) => {
+          if (step.type === 'tool') return html`<${ToolStep} key=${i} step=${step} />`;
+          if (step.type === 'thinking') {
+            return html`<details class="tool thinking" key=${i}><summary><span class="name">Thinking</span></summary><pre class="value">${step.text}</pre></details>`;
+          }
+          return html`<div class="turn" key=${i}>
+            <div class="n"><span>${step.type === 'prompt' ? 'Prompt' : 'Triagent'}</span><span>${clock(step.at)}</span></div>
+            <${Clip} ctx=${ctx} cls=${step.type === 'prompt' ? 'q a' : 'a'} text=${step.text} />
+          </div>`;
+        })}
+      </div>
+    </div>
   `;
 }
 

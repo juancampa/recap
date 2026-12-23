@@ -473,6 +473,130 @@ pub fn restore_session(projects_dir: &Path, archive_dir: &Path, id: &str) -> Res
     Ok(())
 }
 
+/// The text of the transcript of the session `id`: the session file, or
+/// the archive copy when Claude Code deleted the file.
+pub fn session_transcript(projects_dir: &Path, archive_dir: &Path, id: &str) -> Result<String> {
+    // The id becomes part of a file name.
+    anyhow::ensure!(
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "`{id}` is not a session id"
+    );
+    for (root, suffix, archived) in [
+        (projects_dir, TRANSCRIPT_SUFFIX.to_string(), false),
+        (archive_dir, format!("{TRANSCRIPT_SUFFIX}{ARCHIVE_SUFFIX}"), true),
+    ] {
+        let Ok(read) = fs::read_dir(root) else {
+            continue;
+        };
+        for proj in read.flatten() {
+            let path = proj.path().join(format!("{id}{suffix}"));
+            if path.is_file() {
+                let project = proj.file_name().to_string_lossy().into_owned();
+                return Transcript { project, id: id.to_string(), path, archived }.read();
+            }
+        }
+    }
+    anyhow::bail!("no transcript of the session {id}")
+}
+
+/// The steps of the transcript `content`, in the order of the file. The
+/// function pairs each tool call with its result. It ignores the lines of
+/// subagents (`isSidechain`) and the meta lines that Claude Code adds.
+pub fn transcript_steps(content: &str) -> Vec<recap_api::triage::TranscriptStep> {
+    use recap_api::triage::TranscriptStep;
+    let mut steps = Vec::new();
+    // The index in `steps` of each tool call, by the id of the call.
+    let mut calls: HashMap<String, usize> = HashMap::new();
+    for line in content.lines() {
+        let Ok(line) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if line["isSidechain"].as_bool() == Some(true) || line["isMeta"].as_bool() == Some(true) {
+            continue;
+        }
+        let at = line["timestamp"]
+            .as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&Local));
+        let content = &line["message"]["content"];
+        match line["type"].as_str() {
+            Some("user") => {
+                if let Some(text) = content.as_str() {
+                    steps.push(TranscriptStep::Prompt { at, text: text.to_string() });
+                }
+                for part in content.as_array().into_iter().flatten() {
+                    match part["type"].as_str() {
+                        Some("text") => {
+                            let text = part["text"].as_str().unwrap_or_default().to_string();
+                            steps.push(TranscriptStep::Prompt { at, text });
+                        }
+                        Some("tool_result") => {
+                            let index = part["tool_use_id"].as_str().and_then(|id| calls.get(id));
+                            if let Some(TranscriptStep::Tool { output, error, .. }) = index.and_then(|&i| steps.get_mut(i)) {
+                                *output = Some(tool_result_text(&part["content"]));
+                                *error = part["is_error"].as_bool() == Some(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("assistant") => {
+                for part in content.as_array().into_iter().flatten() {
+                    match part["type"].as_str() {
+                        Some("text") => {
+                            let text = part["text"].as_str().unwrap_or_default();
+                            if !text.trim().is_empty() {
+                                steps.push(TranscriptStep::Text { at, text: text.to_string() });
+                            }
+                        }
+                        Some("thinking") => {
+                            let text = part["thinking"].as_str().unwrap_or_default();
+                            if !text.trim().is_empty() {
+                                steps.push(TranscriptStep::Thinking { at, text: text.to_string() });
+                            }
+                        }
+                        Some("tool_use") => {
+                            if let Some(id) = part["id"].as_str() {
+                                calls.insert(id.to_string(), steps.len());
+                            }
+                            steps.push(TranscriptStep::Tool {
+                                at,
+                                name: part["name"].as_str().unwrap_or("tool").to_string(),
+                                input: part["input"].clone(),
+                                output: None,
+                                error: false,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// The text of the `content` of a tool result: a string, or a list of
+/// parts. An image part becomes `[image]`.
+fn tool_result_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|part| match part["type"].as_str() {
+            Some("text") => part["text"].as_str().unwrap_or_default().to_string(),
+            Some("image") => "[image]".to_string(),
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Read the transcript `content` of the session `session_id`.
 fn load_session(
     session_id: &str,
@@ -1067,6 +1191,33 @@ fn write_snapshot(
 mod tests {
     use super::*;
     use recap_api::EntryFields;
+
+    #[test]
+    fn the_transcript_steps_pair_each_tool_call_with_its_result() {
+        use recap_api::triage::TranscriptStep;
+        let content = [
+            r#"{"type":"user","timestamp":"2026-12-23T05:00:00Z","message":{"role":"user","content":"Triage now."}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<meta>"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"I read the state."}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"curl -s x"}}]}}"#,
+            r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"ok"}],"is_error":true}]}}"#,
+        ]
+        .join("\n");
+        let steps = transcript_steps(&content);
+        assert_eq!(steps.len(), 3);
+        assert!(matches!(&steps[0], TranscriptStep::Prompt { text, at: Some(_) } if text == "Triage now."));
+        assert!(matches!(&steps[1], TranscriptStep::Text { text, .. } if text == "I read the state."));
+        match &steps[2] {
+            TranscriptStep::Tool { name, input, output, error, .. } => {
+                assert_eq!(name, "Bash");
+                assert_eq!(input["command"], "curl -s x");
+                assert_eq!(output.as_deref(), Some("ok"));
+                assert!(*error);
+            }
+            other => panic!("not a tool step: {other:?}"),
+        }
+    }
 
     #[test]
     fn a_harness_tag_is_not_a_prompt() {

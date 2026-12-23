@@ -523,6 +523,11 @@ pub struct Change {
     pub seq: u64,
     pub at: DateTime<Local>,
     pub actor: Actor,
+    /// The Claude Code session of the triagent run or of the chat reply
+    /// that made the change. `None` for the user, for the check runner,
+    /// and for the changes from the time before the server recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// `item`, `session` or `topic`.
     pub kind: String,
     pub id: String,
@@ -532,6 +537,27 @@ pub struct Change {
     pub old: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new: Option<serde_json::Value>,
+}
+
+/// One step of the transcript of a Claude Code session, for the web UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptStep {
+    /// A prompt of the user. In a triagent run, the runner writes it.
+    Prompt { at: Option<DateTime<Local>>, text: String },
+    /// A text of the agent.
+    Text { at: Option<DateTime<Local>>, text: String },
+    /// A thinking block of the agent.
+    Thinking { at: Option<DateTime<Local>>, text: String },
+    /// A tool call and its result. `output` is `None` when the transcript
+    /// has no result for the call.
+    Tool {
+        at: Option<DateTime<Local>>,
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+        error: bool,
+    },
 }
 
 /// One conversation of the user with triagent. It is one Claude
